@@ -1,0 +1,13 @@
+[package]
+name = "yt-transcribe"
+version = "0.1.0"
+edition = "2024"
+description = "Transcribe a YouTube video to SRT with yt-dlp and Apple's on-device speech model"
+
+[[bin]]
+name = "transcribe"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
