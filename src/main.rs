@@ -1,11 +1,12 @@
-//! `caption <url>`: downloads the audio with yt-dlp, transcribes it on-device
-//! with Apple's SpeechTranscriber, and writes a timestamped .srt file.
+//! `caption <url-or-file>`: gets the audio (yt-dlp for URLs, ffmpeg for local
+//! files), transcribes it on-device with Apple's SpeechTranscriber, and writes
+//! a timestamped .srt file or a compact .txt transcript.
 
 use anyhow::{Context, Result, bail};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use std::{
     fs,
-    io::Write,
+    io::{IsTerminal, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -14,18 +15,23 @@ use std::{
 /// Swift helper compiled by build.rs.
 const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/apple-transcribe"));
 
-/// Turn a video URL into a timestamped .srt file, transcribed on-device.
+/// Transcribe a video or audio URL, or a local file, on-device with Apple's speech model.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// Video URL: YouTube, or any other site yt-dlp supports.
-    url: String,
+    /// URL (YouTube, podcast or any other site yt-dlp supports) or a local audio/video file.
+    #[arg(required_unless_present = "list_locales")]
+    input: Option<String>,
 
-    /// Output .srt path (default: "<video title>.srt" in the current directory).
+    /// Output format: srt subtitles, or txt paragraphs with [m:ss] markers (compact, for AI agents).
+    #[arg(short, long, value_enum, default_value_t = Format::Srt)]
+    format: Format,
+
+    /// Output path, or "-" for stdout (default: "<title>.<format>" in the current directory).
     #[arg(short, long)]
     output: Option<PathBuf>,
 
-    /// Spoken language, as a locale identifier.
+    /// Spoken language, as a locale identifier (see --list-locales).
     #[arg(short, long, default_value = "en-US")]
     locale: String,
 
@@ -37,9 +43,32 @@ struct Args {
     #[arg(long, default_value_t = 84)]
     max_cue_chars: usize,
 
-    /// Keep the downloaded audio next to the .srt file.
+    /// Longest txt paragraph, in seconds.
+    #[arg(long, default_value_t = 60.0)]
+    max_paragraph_secs: f64,
+
+    /// Keep the extracted audio (.m4a) next to the output file.
     #[arg(long)]
     keep_audio: bool,
+
+    /// List the locales Apple's on-device speech model supports, then exit.
+    #[arg(long)]
+    list_locales: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum Format {
+    Srt,
+    Txt,
+}
+
+impl Format {
+    fn extension(self) -> &'static str {
+        match self {
+            Format::Srt => "srt",
+            Format::Txt => "txt",
+        }
+    }
 }
 
 struct Token {
@@ -56,6 +85,10 @@ struct Cue {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.list_locales {
+        let status = Command::new(install_helper()?).arg("--list-locales").status()?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
 
     let work = std::env::temp_dir().join(format!("caption-{}", std::process::id()));
     fs::create_dir_all(&work)?;
@@ -65,34 +98,56 @@ fn main() -> Result<()> {
 }
 
 fn run(args: &Args, work: &Path) -> Result<()> {
-    eprintln!("Downloading audio…");
-    let audio = download_audio(&args.url, work)?;
-    let title = audio.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    let output = args.output.clone().unwrap_or_else(|| PathBuf::from(format!("{title}.srt")));
+    let input = args.input.as_deref().expect("clap requires input unless --list-locales");
+    let interactive = std::io::stderr().is_terminal();
+
+    let (audio, title) = if Path::new(input).is_file() {
+        eprintln!("Extracting audio…");
+        extract_audio(Path::new(input), work)?
+    } else {
+        eprintln!("Downloading audio…");
+        download_audio(input, work, interactive)?
+    };
 
     eprintln!("Transcribing \"{title}\" on-device ({})…", args.locale);
-    let phrases = transcribe(&audio, &args.locale)?;
+    let phrases = transcribe(&audio, &args.locale, interactive)?;
     let cues = build_cues(&phrases, args.max_cue_secs, args.max_cue_chars);
     if cues.is_empty() {
         bail!("no speech was recognised");
     }
 
-    fs::write(&output, to_srt(&cues)).with_context(|| format!("writing {}", output.display()))?;
+    let body = match args.format {
+        Format::Srt => to_srt(&cues),
+        Format::Txt => to_txt(&cues, &title, input, &args.locale, args.max_paragraph_secs),
+    };
+
+    let output = args
+        .output
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(format!("{title}.{}", args.format.extension())));
+    if output.as_os_str() == "-" {
+        std::io::stdout().write_all(body.as_bytes())?;
+        return Ok(());
+    }
+
+    fs::write(&output, body).with_context(|| format!("writing {}", output.display()))?;
     if args.keep_audio {
         let kept = output.with_extension("m4a");
         fs::copy(&audio, &kept)?;
         eprintln!("Audio kept at {}", kept.display());
     }
-    eprintln!("Wrote {} cues to {}", cues.len(), output.display());
+    eprintln!("Wrote {} ({} cues, {})", output.display(), cues.len(), clock(cues.last().unwrap().end));
+    println!("{}", output.display());
     Ok(())
 }
 
-/// Downloads the best audio track as .m4a and returns its path.
-fn download_audio(url: &str, work: &Path) -> Result<PathBuf> {
+/// Downloads the best audio track as .m4a and returns its path and title.
+fn download_audio(url: &str, work: &Path, progress: bool) -> Result<(PathBuf, String)> {
     let template = work.join("%(title).200B.%(ext)s");
     let path_file = work.join("downloaded-path.txt");
     let status = Command::new("yt-dlp")
-        .args(["--no-playlist", "-x", "--audio-format", "m4a", "--no-warnings", "-q", "--progress"])
+        .args(["--no-playlist", "-x", "--audio-format", "m4a", "--no-warnings", "-q"])
+        .args(progress.then_some("--progress"))
         .args(["--print-to-file", "after_move:filepath"])
         .arg(&path_file)
         .arg("-o")
@@ -104,19 +159,38 @@ fn download_audio(url: &str, work: &Path) -> Result<PathBuf> {
     if !status.success() {
         bail!("yt-dlp failed for {url}");
     }
-    let path = fs::read_to_string(&path_file).unwrap_or_default().trim().to_owned();
-    if path.is_empty() || !Path::new(&path).exists() {
+    let path = PathBuf::from(fs::read_to_string(&path_file).unwrap_or_default().trim());
+    if !path.is_file() {
         bail!("yt-dlp did not report a downloaded file");
     }
-    Ok(PathBuf::from(path))
+    let title = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    Ok((path, title))
+}
+
+/// Converts a local audio or video file's audio track to .m4a and returns its path and title.
+fn extract_audio(file: &Path, work: &Path) -> Result<(PathBuf, String)> {
+    let out = work.join("audio.m4a");
+    let status = Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-i"])
+        .arg(file)
+        .args(["-vn", "-c:a", "aac", "-b:a", "128k"])
+        .arg(&out)
+        .status()
+        .context("failed to run ffmpeg; install it with `brew install ffmpeg`")?;
+    if !status.success() {
+        bail!("ffmpeg could not read the audio in {}", file.display());
+    }
+    let title = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    Ok((out, title))
 }
 
 /// Runs the Swift helper and parses its token stream into phrases.
-fn transcribe(audio: &Path, locale: &str) -> Result<Vec<Vec<Token>>> {
+fn transcribe(audio: &Path, locale: &str, progress: bool) -> Result<Vec<Vec<Token>>> {
     let helper = install_helper()?;
     let out = Command::new(&helper)
         .arg(audio)
         .arg(locale)
+        .env("CAPTION_PROGRESS", if progress { "1" } else { "0" })
         .stderr(Stdio::inherit())
         .output()
         .with_context(|| format!("failed to run {}", helper.display()))?;
@@ -155,8 +229,12 @@ fn install_helper() -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Groups word tokens into subtitle cues, breaking at phrase ends, pauses,
-/// sentence ends, and the duration and length limits.
+fn ends_sentence(text: &str) -> bool {
+    text.trim_end().ends_with(['.', '?', '!'])
+}
+
+/// Groups word tokens into cues, breaking at phrase ends, pauses, sentence
+/// ends, and the duration and length limits. Cue text is a single line.
 fn build_cues(phrases: &[Vec<Token>], max_secs: f64, max_chars: usize) -> Vec<Cue> {
     let mut cues = Vec::new();
     for phrase in phrases {
@@ -172,40 +250,82 @@ fn build_cues(phrases: &[Vec<Token>], max_secs: f64, max_chars: usize) -> Vec<Cu
             let c = cue.get_or_insert(Cue { start: token.start, end: token.end, text: String::new() });
             c.text.push_str(&token.text);
             c.end = token.end;
-            let sentence_end = c.text.trim_end().ends_with(['.', '?', '!']);
-            if sentence_end && c.text.trim().len() >= max_chars / 3 {
+            if ends_sentence(&c.text) && c.text.trim().len() >= max_chars / 3 {
                 cues.push(cue.take().unwrap());
             }
         }
         cues.extend(cue);
     }
     for c in &mut cues {
-        c.text = wrap(c.text.split_whitespace().collect::<Vec<_>>().join(" "), 42);
+        c.text = c.text.split_whitespace().collect::<Vec<_>>().join(" ");
     }
     cues.retain(|c| !c.text.is_empty());
     cues
 }
 
 /// Splits text longer than `width` onto two lines at the space nearest the middle.
-fn wrap(text: String, width: usize) -> String {
+fn wrap(text: &str, width: usize) -> String {
     if text.len() <= width {
-        return text;
+        return text.to_owned();
     }
     let mid = text.len() / 2;
     match text.match_indices(' ').map(|(i, _)| i).min_by_key(|i| i.abs_diff(mid)) {
         Some(i) => format!("{}\n{}", &text[..i], &text[i + 1..]),
-        None => text,
+        None => text.to_owned(),
     }
 }
 
 fn to_srt(cues: &[Cue]) -> String {
     let mut out = String::new();
     for (i, c) in cues.iter().enumerate() {
-        out += &format!("{}\n{} --> {}\n{}\n\n", i + 1, timestamp(c.start), timestamp(c.end), c.text);
+        out += &format!("{}\n{} --> {}\n{}\n\n", i + 1, timestamp(c.start), timestamp(c.end), wrap(&c.text, 42));
     }
     out
 }
 
+/// Joins cues into paragraphs that each start with a [m:ss] marker. A new
+/// paragraph starts after a pause over two seconds, at a sentence end once the
+/// paragraph is half of `max_secs` long, or when it reaches `max_secs`.
+fn to_txt(cues: &[Cue], title: &str, source: &str, locale: &str, max_secs: f64) -> String {
+    let duration = cues.last().map_or(0.0, |c| c.end);
+    let mut out = format!(
+        "# {title}\nSource: {source}\nDuration: {}\nTranscribed on-device (Apple SpeechTranscriber, {locale}); each paragraph starts at its [m:ss] time.",
+        clock(duration)
+    );
+    let mut para_start: Option<f64> = None;
+    let mut prev: Option<&Cue> = None;
+    for cue in cues {
+        let new_para = match (para_start, prev) {
+            (Some(start), Some(p)) => {
+                let length = cue.end - start;
+                cue.start - p.end > 2.0 || length > max_secs || (length > max_secs / 2.0 && ends_sentence(&p.text))
+            }
+            _ => true,
+        };
+        if new_para {
+            out += &format!("\n\n[{}] ", clock(cue.start));
+            para_start = Some(cue.start);
+        } else {
+            out.push(' ');
+        }
+        out += &cue.text;
+        prev = Some(cue);
+    }
+    out.push('\n');
+    out
+}
+
+/// Formats seconds as m:ss, or h:mm:ss from one hour.
+fn clock(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// Formats seconds as an SRT timestamp, HH:MM:SS,mmm.
 fn timestamp(secs: f64) -> String {
     let ms = (secs.max(0.0) * 1000.0).round() as u64;
     format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
@@ -219,6 +339,10 @@ mod tests {
         Token { start, end, text: text.to_owned() }
     }
 
+    fn cue(start: f64, end: f64, text: &str) -> Cue {
+        Cue { start, end, text: text.to_owned() }
+    }
+
     #[test]
     fn timestamp_formats_hours_minutes_seconds_millis() {
         assert_eq!(timestamp(0.0), "00:00:00,000");
@@ -227,9 +351,16 @@ mod tests {
     }
 
     #[test]
+    fn clock_adds_hours_only_when_needed() {
+        assert_eq!(clock(5.9), "0:05");
+        assert_eq!(clock(754.0), "12:34");
+        assert_eq!(clock(3725.0), "1:02:05");
+    }
+
+    #[test]
     fn wrap_splits_long_text_at_the_space_nearest_the_middle() {
-        assert_eq!(wrap("short line".into(), 42), "short line");
-        let wrapped = wrap("Cool thing about these guys, is that they have really long".into(), 42);
+        assert_eq!(wrap("short line", 42), "short line");
+        let wrapped = wrap("Cool thing about these guys, is that they have really long", 42);
         assert_eq!(wrapped, "Cool thing about these guys,\nis that they have really long");
     }
 
@@ -255,17 +386,39 @@ mod tests {
 
     #[test]
     fn cues_end_at_a_sentence_once_long_enough() {
-        let phrase = vec![
-            tok(0.0, 0.5, "This is a complete sentence."),
-            tok(0.5, 1.0, " And another one."),
-        ];
+        let phrase = vec![tok(0.0, 0.5, "This is a complete sentence."), tok(0.5, 1.0, " And another one.")];
         let texts: Vec<_> = build_cues(&[phrase], 6.0, 84).into_iter().map(|c| c.text).collect();
         assert_eq!(texts, ["This is a complete sentence.", "And another one."]);
     }
 
     #[test]
-    fn srt_numbers_cues_from_one() {
-        let cues = [Cue { start: 1.02, end: 3.42, text: "Hi".into() }];
-        assert_eq!(to_srt(&cues), "1\n00:00:01,020 --> 00:00:03,420\nHi\n\n");
+    fn srt_numbers_cues_from_one_and_wraps_long_lines() {
+        assert_eq!(to_srt(&[cue(1.02, 3.42, "Hi")]), "1\n00:00:01,020 --> 00:00:03,420\nHi\n\n");
+        let long = to_srt(&[cue(0.0, 1.0, "Cool thing about these guys, is that they have really long")]);
+        assert!(long.ends_with("Cool thing about these guys,\nis that they have really long\n\n"));
+    }
+
+    #[test]
+    fn txt_has_a_header_and_timestamped_paragraphs() {
+        let cues = [
+            cue(1.0, 3.0, "First sentence."),
+            cue(3.0, 5.0, "Same paragraph."),
+            cue(9.0, 10.0, "After a pause."),
+        ];
+        let txt = to_txt(&cues, "Talk", "https://example.com/v", "en-US", 60.0);
+        assert!(txt.starts_with("# Talk\nSource: https://example.com/v\nDuration: 0:10\n"));
+        assert!(txt.ends_with("\n[0:01] First sentence. Same paragraph.\n\n[0:09] After a pause.\n"));
+    }
+
+    #[test]
+    fn txt_paragraphs_break_at_sentences_after_half_the_limit() {
+        let cues = [
+            cue(0.0, 10.0, "Opening."),
+            cue(10.0, 20.0, "Second."),
+            cue(20.0, 40.0, "Third."),
+            cue(40.0, 45.0, "Fourth"),
+        ];
+        let txt = to_txt(&cues, "T", "s", "en-US", 60.0);
+        assert!(txt.ends_with("\n[0:00] Opening. Second.\n\n[0:20] Third. Fourth\n"));
     }
 }

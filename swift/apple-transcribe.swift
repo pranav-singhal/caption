@@ -1,8 +1,10 @@
 // apple-transcribe <audio-file> <locale>
+// apple-transcribe --list-locales
 //
 // Transcribes an audio file on-device with Apple's SpeechTranscriber (macOS 26+).
 // stdout: one line per token as "start\tend\ttext" (seconds), and an empty line
-// after each phrase. Progress and errors go to stderr.
+// after each phrase. Errors go to stderr, and so does progress unless the
+// CAPTION_PROGRESS environment variable is "0".
 
 import AVFoundation
 import Foundation
@@ -35,7 +37,14 @@ struct AppleTranscribe {
 
     static func run() async throws {
         let args = CommandLine.arguments
+        if args.count == 2 && args[1] == "--list-locales" {
+            let installed = Set(await SpeechTranscriber.installedLocales.map { $0.identifier(.bcp47) })
+            let ids = await SpeechTranscriber.supportedLocales.map { $0.identifier(.bcp47) }.sorted()
+            for id in ids { print(installed.contains(id) ? "\(id)\t(installed)" : id) }
+            return
+        }
         guard args.count == 3 else { throw Failure("usage: apple-transcribe <audio-file> <locale>") }
+        let progress = ProcessInfo.processInfo.environment["CAPTION_PROGRESS"] != "0"
 
         let requested = Locale(identifier: args[2])
         guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: requested) else {
@@ -70,10 +79,12 @@ struct AppleTranscribe {
                     lines += "\(range.start.seconds)\t\(range.end.seconds)\t\(text)\n"
                 }
                 print(lines)
-                FileHandle.standardError.write(Data(
-                    "\r  transcribed \(clock(result.range.end.seconds)) / \(clock(duration))".utf8))
+                if progress {
+                    FileHandle.standardError.write(Data(
+                        "\r  transcribed \(clock(result.range.end.seconds)) / \(clock(duration))".utf8))
+                }
             }
-            FileHandle.standardError.write(Data("\n".utf8))
+            if progress { FileHandle.standardError.write(Data("\n".utf8)) }
         }
 
         if let last = try await analyzer.analyzeSequence(from: file) {
