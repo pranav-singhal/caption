@@ -1,11 +1,16 @@
 [package]
-name = "yt-transcribe"
+name = "caption"
 version = "0.1.0"
 edition = "2024"
-description = "Transcribe a YouTube video to SRT with yt-dlp and Apple's on-device speech model"
+description = "Turn a video URL into a timestamped .srt file, transcribed on-device by Apple's speech model"
+license = "MIT"
+repository = "https://github.com/pranav-singhal/caption"
+readme = "README.md"
+keywords = ["subtitles", "srt", "transcription", "speech", "macos"]
+categories = ["command-line-utilities", "multimedia::audio"]
 
 [[bin]]
-name = "transcribe"
+name = "caption"
 path = "src/main.rs"
 
 [dependencies]

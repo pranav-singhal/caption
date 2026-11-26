@@ -1,5 +1,5 @@
-//! `transcribe <youtube-url>`: downloads the audio with yt-dlp, transcribes it
-//! on-device with Apple's SpeechTranscriber, and writes a timestamped .srt file.
+//! `caption <url>`: downloads the audio with yt-dlp, transcribes it on-device
+//! with Apple's SpeechTranscriber, and writes a timestamped .srt file.
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -14,11 +14,11 @@ use std::{
 /// Swift helper compiled by build.rs.
 const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/apple-transcribe"));
 
-/// Transcribe a YouTube video to a timestamped SRT file, on-device.
+/// Turn a video URL into a timestamped .srt file, transcribed on-device.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// YouTube video URL.
+    /// Video URL: YouTube, or any other site yt-dlp supports.
     url: String,
 
     /// Output .srt path (default: "<video title>.srt" in the current directory).
@@ -57,7 +57,7 @@ struct Cue {
 fn main() -> Result<()> {
     let args = Args::parse();
 
-    let work = std::env::temp_dir().join(format!("yt-transcribe-{}", std::process::id()));
+    let work = std::env::temp_dir().join(format!("caption-{}", std::process::id()));
     fs::create_dir_all(&work)?;
     let result = run(&args, &work);
     let _ = fs::remove_dir_all(&work);
@@ -143,7 +143,7 @@ fn transcribe(audio: &Path, locale: &str) -> Result<Vec<Vec<Token>>> {
 /// Writes the embedded helper to the user cache directory once per build.
 fn install_helper() -> Result<PathBuf> {
     let hash = HELPER.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));
-    let dir = PathBuf::from(std::env::var("HOME")?).join("Library/Caches/yt-transcribe");
+    let dir = PathBuf::from(std::env::var("HOME")?).join("Library/Caches/caption");
     let path = dir.join(format!("apple-transcribe-{hash:016x}"));
     if !path.exists() {
         fs::create_dir_all(&dir)?;
@@ -209,4 +209,63 @@ fn to_srt(cues: &[Cue]) -> String {
 fn timestamp(secs: f64) -> String {
     let ms = (secs.max(0.0) * 1000.0).round() as u64;
     format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tok(start: f64, end: f64, text: &str) -> Token {
+        Token { start, end, text: text.to_owned() }
+    }
+
+    #[test]
+    fn timestamp_formats_hours_minutes_seconds_millis() {
+        assert_eq!(timestamp(0.0), "00:00:00,000");
+        assert_eq!(timestamp(3725.4567), "01:02:05,457");
+        assert_eq!(timestamp(-1.0), "00:00:00,000");
+    }
+
+    #[test]
+    fn wrap_splits_long_text_at_the_space_nearest_the_middle() {
+        assert_eq!(wrap("short line".into(), 42), "short line");
+        let wrapped = wrap("Cool thing about these guys, is that they have really long".into(), 42);
+        assert_eq!(wrapped, "Cool thing about these guys,\nis that they have really long");
+    }
+
+    #[test]
+    fn cues_break_at_phrase_ends_and_pauses() {
+        let phrases = vec![
+            vec![tok(0.0, 0.5, "Hello"), tok(0.5, 1.0, " there"), tok(3.0, 3.5, " friend")],
+            vec![tok(4.0, 4.5, "Next"), tok(4.5, 5.0, " phrase")],
+        ];
+        let cues = build_cues(&phrases, 6.0, 84);
+        let texts: Vec<_> = cues.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["Hello there", "friend", "Next phrase"]);
+        assert_eq!((cues[1].start, cues[1].end), (3.0, 3.5));
+    }
+
+    #[test]
+    fn cues_respect_the_duration_limit() {
+        let words: Vec<_> = (0..10).map(|i| tok(i as f64, i as f64 + 0.9, " word")).collect();
+        let cues = build_cues(&[words], 3.0, 84);
+        assert!(cues.iter().all(|c| c.end - c.start <= 3.0));
+        assert_eq!(cues.iter().map(|c| c.text.split(' ').count()).sum::<usize>(), 10);
+    }
+
+    #[test]
+    fn cues_end_at_a_sentence_once_long_enough() {
+        let phrase = vec![
+            tok(0.0, 0.5, "This is a complete sentence."),
+            tok(0.5, 1.0, " And another one."),
+        ];
+        let texts: Vec<_> = build_cues(&[phrase], 6.0, 84).into_iter().map(|c| c.text).collect();
+        assert_eq!(texts, ["This is a complete sentence.", "And another one."]);
+    }
+
+    #[test]
+    fn srt_numbers_cues_from_one() {
+        let cues = [Cue { start: 1.02, end: 3.42, text: "Hi".into() }];
+        assert_eq!(to_srt(&cues), "1\n00:00:01,020 --> 00:00:03,420\nHi\n\n");
+    }
 }
