@@ -43,6 +43,7 @@ This is automatic speech recognition. Names, jargon, and acronyms can be mishear
 ## Errors
 
 - `yt-dlp failed`: the video is private, age-restricted, region-locked, or DRM-protected (Spotify, Netflix). Ask the user for a downloaded file.
+- `Sign in to confirm you're not a bot`: YouTube is temporarily blocking downloads from this network, usually after many downloads in a row. Do not retry in a loop. Tell the user, and suggest trying again later or giving you the media file.
 - `no speech was recognised`: the audio is music or silence, or the locale is wrong.
 - `locale ... is not supported`: choose one from `caption --list-locales`.
 - `ffmpeg could not read the audio`: the local file is not valid audio or video.
