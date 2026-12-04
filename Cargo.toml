@@ -1,6 +1,6 @@
 [package]
 name = "caption"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Turn a video, podcast or lecture into a timestamped transcript, transcribed on-device by Apple's speech model"
 license = "MIT"

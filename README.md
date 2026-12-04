@@ -46,6 +46,7 @@ Options:
       --max-paragraph-secs <MAX_PARAGRAPH_SECS>  Longest txt paragraph, in seconds [default: 60]
       --keep-audio                           Keep the extracted audio (.m4a) next to the output file
       --list-locales                         List the locales Apple's on-device speech model supports, then exit
+  -v, --verbose                              Show yt-dlp's and ffmpeg's full output
 ```
 
 Examples:

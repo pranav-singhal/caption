@@ -54,6 +54,10 @@ struct Args {
     /// List the locales Apple's on-device speech model supports, then exit.
     #[arg(long)]
     list_locales: bool,
+
+    /// Show yt-dlp's and ffmpeg's full output.
+    #[arg(short, long)]
+    verbose: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
@@ -102,11 +106,11 @@ fn run(args: &Args, work: &Path) -> Result<()> {
     let interactive = std::io::stderr().is_terminal();
 
     let (audio, title) = if Path::new(input).is_file() {
-        eprintln!("Extracting audio…");
-        extract_audio(Path::new(input), work)?
+        eprintln!("Extracting audio from {input}…");
+        extract_audio(Path::new(input), work, interactive, args.verbose)?
     } else {
-        eprintln!("Downloading audio…");
-        download_audio(input, work, interactive)?
+        eprintln!("Looking up {input} (this can take a few seconds)…");
+        download_audio(input, work, interactive, args.verbose)?
     };
 
     eprintln!("Transcribing \"{title}\" on-device ({})…", args.locale);
@@ -142,18 +146,29 @@ fn run(args: &Args, work: &Path) -> Result<()> {
 }
 
 /// Downloads the best audio track as .m4a and returns its path and title.
-fn download_audio(url: &str, work: &Path, progress: bool) -> Result<(PathBuf, String)> {
+/// Progress goes to stderr (yt-dlp's stdout is redirected there too), so
+/// stdout stays clean for `-o -`.
+fn download_audio(url: &str, work: &Path, progress: bool, verbose: bool) -> Result<(PathBuf, String)> {
     let template = work.join("%(title).200B.%(ext)s");
     let path_file = work.join("downloaded-path.txt");
-    let status = Command::new("yt-dlp")
-        .args(["--no-playlist", "-x", "--audio-format", "m4a", "--no-warnings", "-q"])
-        .args(progress.then_some("--progress"))
+    let mut cmd = Command::new("yt-dlp");
+    cmd.args(["--no-playlist", "-x", "--audio-format", "m4a"]);
+    // With --verbose, yt-dlp's own log names each step instead.
+    if !verbose {
+        // --print implies --quiet and --simulate; --no-simulate keeps the download.
+        cmd.args(["--no-warnings", "--no-simulate"])
+            .args(["-O", r#"video:Found "%(title)s" by %(channel,uploader|an unknown channel)s (%(duration>%H:%M:%S|unknown length)s)"#])
+            .args(["-O", "video:Downloading audio (%(filesize,filesize_approx|unknown size)#DB)…"])
+            .args(["-O", "post_process:Converting audio to m4a…"])
+            .args(progress.then_some("--progress"));
+    }
+    let status = cmd
         .args(["--print-to-file", "after_move:filepath"])
         .arg(&path_file)
         .arg("-o")
         .arg(&template)
         .arg(url)
-        .stdout(Stdio::null())
+        .stdout(Stdio::from(std::io::stderr()))
         .status()
         .context("failed to run yt-dlp; install it with `brew install yt-dlp`")?;
     if !status.success() {
@@ -168,10 +183,12 @@ fn download_audio(url: &str, work: &Path, progress: bool) -> Result<(PathBuf, St
 }
 
 /// Converts a local audio or video file's audio track to .m4a and returns its path and title.
-fn extract_audio(file: &Path, work: &Path) -> Result<(PathBuf, String)> {
+fn extract_audio(file: &Path, work: &Path, progress: bool, verbose: bool) -> Result<(PathBuf, String)> {
     let out = work.join("audio.m4a");
     let status = Command::new("ffmpeg")
-        .args(["-nostdin", "-loglevel", "error", "-i"])
+        .args(["-nostdin", "-hide_banner", "-loglevel", if verbose { "info" } else { "error" }])
+        .arg(if progress || verbose { "-stats" } else { "-nostats" })
+        .arg("-i")
         .arg(file)
         .args(["-vn", "-c:a", "aac", "-b:a", "128k"])
         .arg(&out)
