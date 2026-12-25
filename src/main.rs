@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use std::{
     fs,
-    io::{IsTerminal, Write},
+    io::{BufRead, BufReader, IsTerminal, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -50,6 +50,11 @@ struct Args {
     /// Keep the extracted audio (.m4a) next to the output file.
     #[arg(long)]
     keep_audio: bool,
+
+    /// Download with the cookies of a browser you're signed in with, for sites that ask you to
+    /// sign in, e.g. chrome, safari, firefox or "chrome:Profile 1" (passed to yt-dlp; URLs only).
+    #[arg(long, value_name = "BROWSER[:PROFILE]")]
+    cookies_from_browser: Option<String>,
 
     /// List the locales Apple's on-device speech model supports, then exit.
     #[arg(long)]
@@ -110,7 +115,7 @@ fn run(args: &Args, work: &Path) -> Result<()> {
         extract_audio(Path::new(input), work, interactive, args.verbose)?
     } else {
         eprintln!("Looking up {input} (this can take a few seconds)…");
-        download_audio(input, work, interactive, args.verbose)?
+        download_audio(input, work, args.cookies_from_browser.as_deref(), interactive, args.verbose)?
     };
 
     eprintln!("Transcribing \"{title}\" on-device ({})…", args.locale);
@@ -148,7 +153,13 @@ fn run(args: &Args, work: &Path) -> Result<()> {
 /// Downloads the best audio track as .m4a and returns its path and title.
 /// Progress goes to stderr (yt-dlp's stdout is redirected there too), so
 /// stdout stays clean for `-o -`.
-fn download_audio(url: &str, work: &Path, progress: bool, verbose: bool) -> Result<(PathBuf, String)> {
+fn download_audio(
+    url: &str,
+    work: &Path,
+    cookies_from_browser: Option<&str>,
+    progress: bool,
+    verbose: bool,
+) -> Result<(PathBuf, String)> {
     let template = work.join("%(title).200B.%(ext)s");
     let path_file = work.join("downloaded-path.txt");
     let mut cmd = Command::new("yt-dlp");
@@ -162,16 +173,33 @@ fn download_audio(url: &str, work: &Path, progress: bool, verbose: bool) -> Resu
             .args(["-O", "post_process:Converting audio to m4a…"])
             .args(progress.then_some("--progress"));
     }
-    let status = cmd
+    if let Some(browser) = cookies_from_browser {
+        cmd.args(["--cookies-from-browser", browser]);
+    }
+    let mut child = cmd
         .args(["--print-to-file", "after_move:filepath"])
         .arg(&path_file)
         .arg("-o")
         .arg(&template)
         .arg(url)
         .stdout(Stdio::from(std::io::stderr()))
-        .status()
+        .stderr(Stdio::piped())
+        .spawn()
         .context("failed to run yt-dlp; install it with `brew install yt-dlp`")?;
-    if !status.success() {
+
+    // Pass yt-dlp's errors through as they arrive, noting whether one asks for a sign-in.
+    let mut sign_in = false;
+    let mut errors = BufReader::new(child.stderr.take().expect("stderr is piped"));
+    let mut line = Vec::new();
+    while errors.read_until(b'\n', &mut line)? > 0 {
+        std::io::stderr().write_all(&line)?;
+        sign_in |= asks_for_sign_in(&String::from_utf8_lossy(&line));
+        line.clear();
+    }
+    if !child.wait()?.success() {
+        if sign_in {
+            bail!("yt-dlp failed for {url}\n\n{}", sign_in_hint(cookies_from_browser));
+        }
         bail!("yt-dlp failed for {url}");
     }
     let path = PathBuf::from(fs::read_to_string(&path_file).unwrap_or_default().trim());
@@ -180,6 +208,25 @@ fn download_audio(url: &str, work: &Path, progress: bool, verbose: bool) -> Resu
     }
     let title = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     Ok((path, title))
+}
+
+/// Whether a line of yt-dlp's output is an error that signing in could fix: YouTube's bot and
+/// age checks, or any site's error where yt-dlp itself suggests using cookies.
+fn asks_for_sign_in(line: &str) -> bool {
+    line.contains("ERROR:") && (line.contains("Sign in to confirm") || line.contains("--cookies-from-browser"))
+}
+
+/// What to try when the site wants a sign-in.
+fn sign_in_hint(cookies_from_browser: Option<&str>) -> String {
+    match cookies_from_browser {
+        None => "The site wants you to sign in. Sign in to it in your browser, then run the same command with \
+                 --cookies-from-browser chrome (or safari, firefox, brave, edge…)."
+            .to_owned(),
+        Some(browser) => format!(
+            "The site still wants a sign-in with the cookies from {browser}. Check that you're signed in to it there. \
+             If that browser has several profiles, name the one to use, e.g. --cookies-from-browser \"chrome:Profile 1\"."
+        ),
+    }
 }
 
 /// Converts a local audio or video file's audio track to .m4a and returns its path and title.
@@ -358,6 +405,24 @@ mod tests {
 
     fn cue(start: f64, end: f64, text: &str) -> Cue {
         Cue { start, end, text: text.to_owned() }
+    }
+
+    #[test]
+    fn sign_in_errors_are_recognised() {
+        // YouTube's bot check uses a curly apostrophe.
+        assert!(asks_for_sign_in(
+            "ERROR: [youtube] -5gmLoBnfWw: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication."
+        ));
+        assert!(asks_for_sign_in("ERROR: [youtube] abc: Sign in to confirm your age."));
+        assert!(asks_for_sign_in("ERROR: [vimeo] 1: Use --cookies-from-browser or --cookies for the authentication"));
+        assert!(!asks_for_sign_in("ERROR: [youtube] abc: Video unavailable"));
+        assert!(!asks_for_sign_in("[debug] Command-line config: ['--cookies-from-browser', 'chrome']"));
+    }
+
+    #[test]
+    fn sign_in_hint_depends_on_whether_cookies_were_used() {
+        assert!(sign_in_hint(None).contains("--cookies-from-browser chrome"));
+        assert!(sign_in_hint(Some("safari")).contains("cookies from safari"));
     }
 
     #[test]

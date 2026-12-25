@@ -45,6 +45,7 @@ Options:
       --max-cue-chars <MAX_CUE_CHARS>        Longest subtitle cue, in characters (wrapped onto two lines) [default: 84]
       --max-paragraph-secs <MAX_PARAGRAPH_SECS>  Longest txt paragraph, in seconds [default: 60]
       --keep-audio                           Keep the extracted audio (.m4a) next to the output file
+      --cookies-from-browser <BROWSER[:PROFILE]>  Download with the cookies of a browser you're signed in with, for sites that ask you to sign in (passed to yt-dlp; URLs only)
       --list-locales                         List the locales Apple's on-device speech model supports, then exit
   -v, --verbose                              Show yt-dlp's and ffmpeg's full output
 ```
@@ -59,6 +60,17 @@ caption podcast.mp3 -f txt           # local file
 ```
 
 When it runs without a terminal (for example under an AI agent), `caption` hides progress bars and prints only a few status lines on stderr and the output path on stdout.
+
+### "Sign in to confirm you're not a bot"
+
+YouTube sometimes refuses downloads that aren't signed in, and always does for age-restricted videos. Sign in to YouTube in your browser, then let `caption` use that browser's cookies:
+
+```sh
+caption "<url>" --cookies-from-browser chrome               # or safari, firefox, brave, edge…
+caption "<url>" --cookies-from-browser "chrome:Profile 1"   # a specific browser profile
+```
+
+macOS may ask for your password so yt-dlp can decrypt Chrome's cookies; for Safari, your terminal needs Full Disk Access. The downloads then count as your account's, and YouTube can restrict accounts that download a lot, so use this only when you need it.
 
 ## Use with AI agents
 
@@ -76,7 +88,7 @@ Or copy `skills/caption/` into your agent's skills folder, for example `~/.claud
 
 | Step | Network |
 |---|---|
-| Downloading the audio (yt-dlp, URLs only) | Fetches the video from its site |
+| Downloading the audio (yt-dlp, URLs only) | Fetches the video from its site; with `--cookies-from-browser`, signed in as you |
 | First use of a language | macOS downloads Apple's speech model for that language once |
 | Transcription | None: runs on-device |
 | Writing the `.srt` file | None |
